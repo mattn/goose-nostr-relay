@@ -1,0 +1,3 @@
+c_sources = ["native.c"];
+c_include = ["/usr/include/postgresql"];
+c_libs = ["secp256k1", "pq"];

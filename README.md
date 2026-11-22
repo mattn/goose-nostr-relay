@@ -1,0 +1,54 @@
+# goose-nostr-relay
+
+A [Nostr](https://github.com/nostr-protocol/nostr) relay written in [Goose](https://github.com/aardappel/goose).
+
+- HTTP/1.1 and WebSocket (RFC 6455), JSON handling, SHA-256 and SHA-1 written in Goose
+- A single thread runs a `poll()` loop over every connection; new events are matched against every live subscription and written straight to the sockets
+- Connection buffers and stored subscriptions live in `slice_pool`s, so an idle connection holds almost no memory
+- BIP-340 Schnorr signature verification through [libsecp256k1](https://github.com/bitcoin-core/secp256k1)
+- PostgreSQL storage through libpq
+- The only C is `src/native.c`: thin wrappers over the socket calls, libsecp256k1 and libpq, which Goose's standard library does not cover yet
+
+## Supported NIPs
+
+- NIP-01: Basic protocol (including replaceable, ephemeral and addressable events)
+- NIP-09: Event deletion
+- NIP-11: Relay information document
+- NIP-40: Expiration timestamp
+- NIP-45: Event counts
+- NIP-70: Protected events (rejected, since there is no NIP-42 auth)
+
+## Running
+
+```sh
+docker compose up --build
+```
+
+The relay listens on port 8080. Configuration is done with environment variables:
+
+| Variable | Default |
+| --- | --- |
+| `DATABASE_URL` | `postgres://postgres:postgres@localhost:5432/nostr` |
+| `PORT` | `8080` |
+| `RELAY_NAME` | `goose-nostr-relay` |
+| `RELAY_DESCRIPTION` | `A Nostr relay implemented in Goose` |
+| `RELAY_PUBKEY` / `RELAY_CONTACT` / `RELAY_ICON` | (unset) |
+
+## Development
+
+Requires the [Goose compiler](https://github.com/aardappel/goose/releases) (v2026.4), a C compiler, libpq and libsecp256k1 (e.g. `apt install gcc libpq-dev libsecp256k1-dev`).
+
+```sh
+goose run src/test_crypto.goose
+goose run src/test_nostr.goose
+goose build src/main.goose
+./src/main
+```
+
+## License
+
+MIT
+
+## Author
+
+Yasuhiro Matsumoto (a.k.a. mattn)
