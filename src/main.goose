@@ -27,6 +27,7 @@ let MAX_CONTENT_LENGTH = 102400;
 let CREATED_AT_UPPER_LIMIT = 900;
 let MAX_SUBID_LENGTH = 64;
 let MAX_HTTP_HEADER = 16384;
+let MAX_LOG_MESSAGE = 1024;
 
 extern fn gn_listen(port: i32) -> i32;
 extern fn gn_accept(lfd: i32) -> i32;
@@ -35,6 +36,7 @@ extern fn gn_recv(fd: i32, buf: u8[:]) -> i64;
 extern fn gn_send(fd: i32, data: const u8[:]) -> bool;
 extern fn gn_close(fd: i32);
 extern fn gn_random(buf: u8[:]) -> bool;
+extern fn gn_peer(fd: i32, buf: u8[:]) -> i64;
 
 struct PollFd { fd: i32, events: i16, revents: i16 }
 let POLLIN: i16 = 1;
@@ -53,6 +55,7 @@ struct Conn {
     frg: Buf,            // a fragmented message so far
     challenge: u8[..32], // NIP-42
     host: u8[..256],     // the Host header, for the AUTH relay tag
+    ip: u8[..64],        // the client's address, for the log
     authed: u8[..512],   // authenticated pubkeys, 64 hex characters each
 }
 
@@ -111,6 +114,9 @@ fn now() -> i64 { time() as i64 }
 
 fn log(msg: u8[:]) { print(msg); }
 
+// Log what was sent back when it turns the client down.
+fn log_sent(ci: i64, msg: u8[:]) { print("[", conns[ci].ip, "] Sent: ", msg); }
+
 // ---- WebSocket output ----
 
 fn ws_send(ci: i64, opcode: u8, payload: u8[:]) {
@@ -139,6 +145,7 @@ fn send_notice(ci: i64, msg: u8[:]) {
     out.append("[\"NOTICE\",");
     format_escaped(out, msg, ESC_JSON);
     out.push(']');
+    log_sent(ci, out);
     send_text(ci, out);
 }
 
@@ -149,6 +156,7 @@ fn send_ok(ci: i64, id: u8[:], accepted: bool, msg: u8[:]) {
     out.append(if accepted { ",true," } else { ",false," });
     format_escaped(out, msg, ESC_JSON);
     out.push(']');
+    if !accepted { log_sent(ci, out); }
     send_text(ci, out);
 }
 
@@ -159,6 +167,7 @@ fn send_closed(ci: i64, sub_id: u8[:], msg: u8[:]) {
     out.push(',');
     format_escaped(out, msg, ESC_JSON);
     out.push(']');
+    log_sent(ci, out);
     send_text(ci, out);
 }
 
@@ -389,6 +398,8 @@ fn handle_auth(ci: i64, n: json::Node&) {
 }
 
 fn handle_message(ci: i64, text: u8[:]) {
+    let shown, cut = clip_for_log(text, MAX_LOG_MESSAGE);
+    print("[", conns[ci].ip, "] Received: ", shown, if cut { "..." } else { "" });
     guard text.len <= MAX_MESSAGE else { send_notice(ci, "error: message too large"); return; }
     var doc: json::Node[>..] = [];
     var decoded: u8[>..] = [];
@@ -420,23 +431,6 @@ fn handle_message(ci: i64, text: u8[:]) {
 }
 
 // ---- HTTP ----
-
-fn header_value(head: u8[:], name: u8[:]) -> const u8[:] {
-    var result: const u8[:] = "";
-    each_split(head, "\r\n") { line =>
-        let k, v, ok = split_once(line, ':');
-        if ok && k.len == name.len {
-            var same = true;
-            for c, i in k {
-                var a = c;
-                if a >= 'A' && a <= 'Z' { a += 32; }
-                if a != name[i] { same = false; }
-            }
-            if same { result = trim(v); }
-        }
-    };
-    return result;
-}
 
 fn contains_ci(s: u8[:], word: u8[:]) -> bool {
     var low: u8[>..] = [];
@@ -480,6 +474,14 @@ fn handle_http(ci: i64, head: u8[:]) -> bool {
         c.host.clear();
         let host = header_value(head, "host");
         if host.len <= 256 { c.host.append(host); }
+        let ip = client_ip(head, c.ip);
+        if ip.len <= 64 && ip != c.ip {
+            var addr: u8[>..] = [];
+            addr.append(ip);
+            c.ip.clear();
+            c.ip.append(addr);
+        }
+        print("[", c.ip, "] connected");
         guard gn_send(c.fd, resp) else { return false; }
         var auth: u8[>..] = [];
         auth.append("[\"AUTH\",");
@@ -506,6 +508,7 @@ fn handle_http(ci: i64, head: u8[:]) -> bool {
 
 fn close_conn(ci: i64) {
     let c .= conns[ci];
+    if c.ws { print("[", c.ip, "] disconnected"); }
     gn_close(c.fd);
     for s, i in subs { if s.used && s.conn == ci { remove_sub(i); } }
     c.used = false;
@@ -641,6 +644,10 @@ fn add_conn(fd: i32) {
             s.challenge.append(ch);
             s.host.clear();
             s.authed.clear();
+            var peer: u8[64] = [0; 64];
+            let n = gn_peer(fd, peer);
+            s.ip.clear();
+            s.ip.append(peer[..n]);
             return;
         }
     }

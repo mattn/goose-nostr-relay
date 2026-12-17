@@ -419,3 +419,48 @@ fn check_auth_event(ev: Event, challenge: u8[:], expected_relay: u8[:], now: i64
     guard relay_ok else { return "invalid: auth relay does not match"; }
     return verify_event(ev);
 }
+
+// ---- HTTP headers and logging ----
+
+// The value of a header in a request head; `name` must be lowercase.
+fn header_value(head: u8[:], name: u8[:]) -> const u8[:] {
+    var result: const u8[:] = "";
+    each_split(head, "\r\n") { line =>
+        let k, v, ok = split_once(line, ':');
+        if ok && k.len == name.len {
+            var same = true;
+            for c, i in k {
+                var a = c;
+                if a >= 'A' && a <= 'Z' { a += 32; }
+                if a != name[i] { same = false; }
+            }
+            if same { result = trim(v); }
+        }
+    };
+    return result;
+}
+
+// The client's address behind proxies: CF-Connecting-IP, else the first
+// entry of X-Forwarded-For, else X-Real-IP, else the socket peer.
+fn client_ip(head: u8[:], peer: u8[:]) -> const u8[:] {
+    let cf = header_value(head, "cf-connecting-ip");
+    if cf.len > 0 { return cf; }
+    let xff = header_value(head, "x-forwarded-for");
+    if xff.len > 0 {
+        let comma = find(xff, ",");
+        let ip = trim(if comma >= 0 { xff[..comma] } else { xff });
+        if ip.len > 0 { return ip; }
+    }
+    let real = header_value(head, "x-real-ip");
+    if real.len > 0 { return real; }
+    return peer;
+}
+
+// At most `limit` bytes of `text` for a log line, not splitting a UTF-8
+// character; the bool says whether anything was cut off.
+fn clip_for_log(text: u8[:], limit: i64) -> const u8[:], bool {
+    if text.len <= limit { return text, false; }
+    var n = limit;
+    while n > 0 && (text[n] & 0xc0) == 0x80 { n--; }
+    return text[..n], true;
+}
