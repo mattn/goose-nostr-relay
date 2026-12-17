@@ -116,6 +116,23 @@ fn main() {
     expect("auth too new", check_auth_event(auth, "0123456789abcdef", "relay.example.com", 1699999399) != "");
     expect("auth wrong kind", check_auth_event(wrap, "0123456789abcdef", "relay.example.com", 1700000000) != "");
 
+    // Client address and log clipping.
+    let h1 = "GET / HTTP/1.1\r\nHost: x\r\nX-Forwarded-For: 203.0.113.7, 10.0.0.1\r\nCF-Connecting-IP: 2001:db8::1";
+    expect("client ip cf", client_ip(h1, "10.0.0.9") == "2001:db8::1");
+    let h2 = "GET / HTTP/1.1\r\nx-forwarded-for:  203.0.113.7 , 10.0.0.1\r\nX-Real-IP: 198.51.100.2";
+    expect("client ip xff", client_ip(h2, "10.0.0.9") == "203.0.113.7");
+    expect("client ip xff single", client_ip("GET / HTTP/1.1\r\nX-Forwarded-For: 203.0.113.8", "10.0.0.9") == "203.0.113.8");
+    expect("client ip real", client_ip("GET / HTTP/1.1\r\nX-Real-IP: 198.51.100.2", "10.0.0.9") == "198.51.100.2");
+    expect("client ip peer", client_ip("GET / HTTP/1.1\r\nHost: x", "10.0.0.9") == "10.0.0.9");
+    let c1, cut1 = clip_for_log("abc", 1024);
+    expect("clip short", c1 == "abc" && !cut1);
+    let c2, cut2 = clip_for_log("abcdef", 4);
+    expect("clip long", c2 == "abcd" && cut2);
+    let c3, cut3 = clip_for_log("ab\xe3\x81\x82c", 3);
+    expect("clip utf8", c3 == "ab" && cut3);
+    let c4, cut4 = clip_for_log("ab\xe3\x81\x82c", 5);
+    expect("clip utf8 whole", c4 == "ab\xe3\x81\x82" && cut4);
+
     if failures > 0 { print(failures, " failed"); exit(1); }
     print("all passed");
 }

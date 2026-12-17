@@ -6,6 +6,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdbool.h>
+#include <arpa/inet.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
@@ -94,6 +95,24 @@ bool gn_send(int32_t fd, bytes_t data) {
 }
 
 void gn_close(int32_t fd) { close(fd); }
+
+/* The peer's address as text (an IPv4-mapped address as plain IPv4) into
+   buf; returns its length, or 0 when unknown. */
+int64_t gn_peer(int32_t fd, mbytes_t buf) {
+    struct sockaddr_in6 a;
+    socklen_t len = sizeof a;
+    char s[INET6_ADDRSTRLEN];
+    if (getpeername(fd, (struct sockaddr *)&a, &len) < 0 || a.sin6_family != AF_INET6) return 0;
+    if (IN6_IS_ADDR_V4MAPPED(&a.sin6_addr)) {
+        if (!inet_ntop(AF_INET, &a.sin6_addr.s6_addr[12], s, sizeof s)) return 0;
+    } else if (!inet_ntop(AF_INET6, &a.sin6_addr, s, sizeof s)) {
+        return 0;
+    }
+    int64_t n = (int64_t)strlen(s);
+    if (n > buf.len) return 0;
+    memcpy(buf.data, s, (size_t)n);
+    return n;
+}
 
 bool gn_random(mbytes_t buf) {
     int64_t off = 0;
