@@ -331,3 +331,91 @@ fn tag_count(ev: Event) -> i64 {
     guard tags else { return 0; }
     return child_count(tags);
 }
+
+// ---- gift wraps (NIP-59) and authentication (NIP-42) ----
+
+fn is_gift_wrap_kind(kind: i64) -> bool { kind == 1059 || kind == 21059 }
+
+// Whether a filter could match a gift wrap: it names no kinds, or a gift
+// wrap kind among them.
+fn filter_may_match_gift_wrap(f: json::Node&) -> bool {
+    let kinds = json::member(f, "kinds");
+    guard kinds else { return true; }
+    return int_in(kinds, 1059) || int_in(kinds, 21059);
+}
+
+// Whether pk is one of the 64-character pubkeys packed back to back in list.
+fn pubkey_in(list: u8[:], pk: u8[:]) -> bool {
+    guard pk.len == 64 else { return false; }
+    var i = 0;
+    while i + 64 <= list.len {
+        if list[i..i + 64] == pk { return true; }
+        i += 64;
+    }
+    return false;
+}
+
+// Gift wraps go only to a connection authenticated as one of their recipients
+// (`authed` packs its pubkeys); every other event goes to anyone.
+fn gift_wrap_visible(ev: Event, authed: u8[:]) -> bool {
+    guard is_gift_wrap_kind(ev.kind) else { return true; }
+    let tags = ev.tags;
+    guard tags else { return false; }
+    var ok = false;
+    json::each(tags) { t =>
+        if !ok && child_count(t) >= 2 && str_of(nth(t, 0)) == "p" && pubkey_in(authed, str_of(nth(t, 1))) { ok = true; }
+    };
+    return ok;
+}
+
+// The host of a URL or Host header, lowercased, without scheme, port or path.
+fn host_of(out: u8[>..]&, s: u8[:]) {
+    var i = 0;
+    let p = find(s, "://");
+    if p >= 0 { i = p + 3; }
+    var end = i;
+    if end < s.len && s[end] == '[' {
+        while end < s.len && s[end] != ']' { end++; }
+        if end < s.len { end++; }
+    } else {
+        while end < s.len && s[end] != '/' && s[end] != '?' && s[end] != '#' && s[end] != ':' { end++; }
+    }
+    out.append(s[i..end]);
+    to_lower(out);
+}
+
+// A `relay` tag names this relay when its host is the expected one (from
+// RELAY_URL or the Host header); scheme, port and path are not compared.
+fn relay_url_matches(url: u8[:], expected: u8[:]) -> bool {
+    var a: u8[>..] = [];
+    var b: u8[>..] = [];
+    host_of(a, url);
+    host_of(b, expected);
+    return a.len > 0 && a == b;
+}
+
+let AUTH_WINDOW = 600;
+
+// NIP-42: check a kind 22242 event against the connection's challenge.
+fn check_auth_event(ev: Event, challenge: u8[:], expected_relay: u8[:], now: i64) -> const u8[:] {
+    guard ev.kind == 22242 else { return "invalid: auth event must be kind 22242"; }
+    guard ev.created_at >= now - AUTH_WINDOW && ev.created_at <= now + AUTH_WINDOW else {
+        return "invalid: auth event created_at is out of range";
+    }
+    var challenge_ok = false;
+    var relay_ok = false;
+    let tags = ev.tags;
+    if tags {
+        json::each(tags) { t =>
+            if child_count(t) >= 2 {
+                let name = str_of(nth(t, 0));
+                let value = str_of(nth(t, 1));
+                if name == "challenge" && challenge.len > 0 && value == challenge { challenge_ok = true; }
+                if name == "relay" && relay_url_matches(value, expected_relay) { relay_ok = true; }
+            }
+        };
+    }
+    guard challenge_ok else { return "invalid: auth challenge does not match"; }
+    guard relay_ok else { return "invalid: auth relay does not match"; }
+    return verify_event(ev);
+}

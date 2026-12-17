@@ -298,11 +298,19 @@ fn db_apply_deletion(ev: Event) -> u8[>..] {
         var sql: u8[>..] = [];
         var params: u8[>..] = [];
         var q = Query { sql: sql, params: params, n: 0 };
-        sql.append("DELETE FROM event WHERE pubkey = ");
-        param(q, ev.pubkey);
-        sql.append(" AND kind <> 5 AND id = ANY(");
+        // NIP-59: the recipient of a gift wrap may delete it too. Others'
+        // references are skipped like ids that are not stored.
+        var ptv: u8[>..] = [];
+        ptv.push('{');
+        format_text_elem(ptv, str("p:", ev.pubkey));
+        ptv.push('}');
+        sql.append("DELETE FROM event WHERE kind <> 5 AND id = ANY(");
         param(q, ids);
-        sql.append("::text[])");
+        sql.append("::text[]) AND (pubkey = ");
+        param(q, ev.pubkey);
+        sql.append(" OR (kind = 1059 AND tagvalues && ");
+        param(q, ptv);
+        sql.append("::text[]))");
         var out: u8[>..] = [];
         let _n, e = run(q, out);
         if e.len > 0 { return copy(e); }
@@ -310,11 +318,31 @@ fn db_apply_deletion(ev: Event) -> u8[>..] {
     return [];
 }
 
-// The WHERE condition for one filter.
-fn where_clause(q: Query&, f: json::Node&, now: i64) {
+// The WHERE condition for one filter. `authed` packs the pubkeys the
+// connection authenticated as; gift wraps to anyone else are left out here,
+// so they take no limit slots and are not counted.
+fn where_clause(q: Query&, f: json::Node&, now: i64, authed: u8[:]) {
     q.sql.append("(expiration IS NULL OR expiration > ");
     param_int(q, now);
     q.sql.append("::bigint)");
+    if filter_may_match_gift_wrap(f) {
+        if authed.len < 64 {
+            q.sql.append(" AND kind NOT IN (1059, 21059)");
+        } else {
+            var arr: u8[>..] = [];
+            arr.push('{');
+            var i = 0;
+            while i + 64 <= authed.len {
+                if i > 0 { arr.push(','); }
+                format_text_elem(arr, str("p:", authed[i..i + 64]));
+                i += 64;
+            }
+            arr.push('}');
+            q.sql.append(" AND (kind NOT IN (1059, 21059) OR tagvalues && ");
+            param(q, arr);
+            q.sql.append("::text[])");
+        }
+    }
     json::each(f) { m =>
         if m.key == "ids" || m.key == "authors" {
             var arr: u8[>..] = [];
@@ -370,12 +398,12 @@ fn where_clause(q: Query&, f: json::Node&, now: i64) {
 }
 
 // F(raw) for each stored event matching the filter, newest first.
-fn db_query<F>(f: json::Node&, now: i64, limit: i64) -> u8[>..] {
+fn db_query<F>(f: json::Node&, now: i64, limit: i64, authed: u8[:]) -> u8[>..] {
     var sql: u8[>..] = [];
     var params: u8[>..] = [];
     var q = Query { sql: sql, params: params, n: 0 };
     sql.append("SELECT raw FROM event WHERE ");
-    where_clause(q, f, now);
+    where_clause(q, f, now, authed);
     sql.append(" ORDER BY created_at DESC, id ASC LIMIT ");
     param_int(q, limit);
     sql.append("::bigint");
@@ -388,7 +416,7 @@ fn db_query<F>(f: json::Node&, now: i64, limit: i64) -> u8[>..] {
 
 // NIP-45: the number of stored events matching any filter of a REQ-shaped
 // message (filters from element `from` on).
-fn db_count(msg: json::Node&, from: i64, now: i64) -> i64, u8[>..] {
+fn db_count(msg: json::Node&, from: i64, now: i64, authed: u8[:]) -> i64, u8[>..] {
     var sql: u8[>..] = [];
     var params: u8[>..] = [];
     var q = Query { sql: sql, params: params, n: 0 };
@@ -398,7 +426,7 @@ fn db_count(msg: json::Node&, from: i64, now: i64) -> i64, u8[>..] {
         if i >= from {
             if i > from { sql.append(" OR "); }
             sql.push('(');
-            where_clause(q, f, now);
+            where_clause(q, f, now, authed);
             sql.push(')');
         }
         i++;

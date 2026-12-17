@@ -12,6 +12,7 @@
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/random.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -93,6 +94,19 @@ bool gn_send(int32_t fd, bytes_t data) {
 }
 
 void gn_close(int32_t fd) { close(fd); }
+
+bool gn_random(mbytes_t buf) {
+    int64_t off = 0;
+    while (off < buf.len) {
+        ssize_t n = getrandom(buf.data + off, (size_t)(buf.len - off), 0);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        off += n;
+    }
+    return true;
+}
 
 /* ---- BIP-340 ---- */
 

@@ -15,8 +15,9 @@ A [Nostr](https://github.com/nostr-protocol/nostr) relay written in [Goose](http
 - NIP-09: Event deletion
 - NIP-11: Relay information document
 - NIP-40: Expiration timestamp
+- NIP-42: Authentication of clients to relays (gift wraps, kind 1059/21059, are only served to their authenticated recipients)
 - NIP-45: Event counts
-- NIP-70: Protected events (rejected, since there is no NIP-42 auth)
+- NIP-70: Protected events (accepted only from their authenticated author)
 
 ## Running
 
@@ -33,6 +34,7 @@ The relay listens on port 8080. Configuration is done with environment variables
 | `RELAY_NAME` | `goose-nostr-relay` |
 | `RELAY_DESCRIPTION` | `A Nostr relay implemented in Goose` |
 | `RELAY_PUBKEY` / `RELAY_CONTACT` / `RELAY_ICON` | (unset) |
+| `RELAY_URL` | (unset; the AUTH `relay` tag is checked against the Host header) |
 
 ## Development
 

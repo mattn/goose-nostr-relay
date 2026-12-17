@@ -34,6 +34,7 @@ extern fn gn_poll(fds: PollFd[:], timeout_ms: i32) -> i32;
 extern fn gn_recv(fd: i32, buf: u8[:]) -> i64;
 extern fn gn_send(fd: i32, data: const u8[:]) -> bool;
 extern fn gn_close(fd: i32);
+extern fn gn_random(buf: u8[:]) -> bool;
 
 struct PollFd { fd: i32, events: i16, revents: i16 }
 let POLLIN: i16 = 1;
@@ -50,6 +51,9 @@ struct Conn {
     frag_op: u8,         // opcode of the fragmented message being assembled
     inb: Buf,            // bytes read but not yet handled
     frg: Buf,            // a fragmented message so far
+    challenge: u8[..32], // NIP-42
+    host: u8[..256],     // the Host header, for the AUTH relay tag
+    authed: u8[..512],   // authenticated pubkeys, 64 hex characters each
 }
 
 struct Sub {
@@ -65,6 +69,7 @@ var subs: Sub[5120];
 var reqs = slice_pool<u8> {};
 var bufs = slice_pool<u8> {};
 var relay_info: u8[>..] = [];
+var relay_url: u8[>..] = [];
 
 let BUF_MIN = 4096;
 let BUF_IDLE_MAX = 65536;
@@ -207,7 +212,7 @@ fn add_sub(ci: i64, id: u8[:], text: u8[:]) -> bool {
 // Deliver an accepted event to every live subscription that matches it.
 fn broadcast(ev: Event, raw: u8[:]) {
     for s, i in subs {
-        if s.used && !conns[s.conn].dead {
+        if s.used && !conns[s.conn].dead && gift_wrap_visible(ev, conns[s.conn].authed) {
             var doc: json::Node[>..] = [];
             var decoded: u8[>..] = [];
             let root, _err = json::parse(reqs.items[s.at..s.at + s.len], doc, decoded);
@@ -274,7 +279,7 @@ fn handle_req(ci: i64, msg: json::Node&, text: u8[:]) {
         if k >= 2 && failed.len == 0 {
             let limit = filter_limit(f, DEFAULT_LIMIT, MAX_LIMIT);
             if limit > 0 {
-                let e = db_query(f, ts, limit) { raw =>
+                let e = db_query(f, ts, limit, conns[ci].authed) { raw =>
                     // Stored events start with {"id":"<64 hex>".
                     var key: u8[..64] = [];
                     if raw.len > 71 { key.append(raw[7..71]); }
@@ -303,7 +308,7 @@ fn handle_count(ci: i64, msg: json::Node&) {
     let id = str_of(nth(msg, 1));
     let err = check_filters(msg);
     if err.len > 0 { send_closed(ci, id, err); return; }
-    let n, e = db_count(msg, 2, now());
+    let n, e = db_count(msg, 2, now(), conns[ci].authed);
     if e.len > 0 { send_closed(ci, id, e); return; }
     var out: u8[>..] = [];
     out.append("[\"COUNT\",");
@@ -313,7 +318,7 @@ fn handle_count(ci: i64, msg: json::Node&) {
 }
 
 // Decide on an event; returns the OK message and whether it was accepted.
-fn accept_event(ev: Event) -> u8[>..], bool {
+fn accept_event(ci: i64, ev: Event) -> u8[>..], bool {
     let ts = now();
     if tag_count(ev) > MAX_EVENT_TAGS { return str("invalid: too many tags"), false; }
     if ev.content.len > MAX_CONTENT_LENGTH { return str("invalid: content too long"), false; }
@@ -324,9 +329,9 @@ fn accept_event(ev: Event) -> u8[>..], bool {
     if verr.len > 0 { return str(verr), false; }
     let exp, has_exp = expiration(ev);
     if has_exp && exp <= ts { return str("invalid: event has expired"), false; }
-    // NIP-70: without NIP-42 auth there is no telling who is publishing.
-    if has_tag(ev, "-") {
-        return str("auth-required: protected events are not accepted by this relay"), false;
+    // NIP-70: only the author, authenticated with NIP-42, may publish it.
+    if has_tag(ev, "-") && !pubkey_in(conns[ci].authed, ev.pubkey) {
+        return str("auth-required: this event may only be published by its author"), false;
     }
     var raw: u8[>..] = [];
     format_event(raw, ev);
@@ -355,8 +360,32 @@ fn handle_event(ci: i64, n: json::Node&) {
         send_ok(ci, str_of(json::member(n, "id")), false, err);
         return;
     }
-    let msg, accepted = accept_event(ev);
+    let msg, accepted = accept_event(ci, ev);
     send_ok(ci, ev.id, accepted, msg);
+}
+
+// NIP-42: an AUTH event adds its pubkey to the connection's.
+fn handle_auth(ci: i64, n: json::Node&) {
+    let ev, err = parse_event(n);
+    if err.len > 0 {
+        send_ok(ci, str_of(json::member(n, "id")), false, err);
+        return;
+    }
+    let c .= conns[ci];
+    let expected: u8[:] = if relay_url.len > 0 { relay_url } else { c.host };
+    let aerr = check_auth_event(ev, c.challenge, expected, now());
+    if aerr.len > 0 { send_ok(ci, ev.id, false, aerr); return; }
+    if !pubkey_in(c.authed, ev.pubkey) {
+        if c.authed.len + 64 > 512 {
+            // Full: forget the oldest.
+            var keep: u8[>..] = [];
+            keep.append(c.authed[64..]);
+            c.authed.clear();
+            c.authed.append(keep);
+        }
+        c.authed.append(ev.pubkey);
+    }
+    send_ok(ci, ev.id, true, "");
 }
 
 fn handle_message(ci: i64, text: u8[:]) {
@@ -374,6 +403,8 @@ fn handle_message(ci: i64, text: u8[:]) {
     let arg = nth(root, 1);
     if cmd == "EVENT" && argc == 1 && arg {
         handle_event(ci, arg);
+    } else if cmd == "AUTH" && argc == 1 && arg {
+        handle_auth(ci, arg);
     } else if cmd == "REQ" && argc >= 1 {
         if sub_id_ok(ci, arg) { handle_req(ci, root, text); }
     } else if cmd == "COUNT" && argc >= 1 {
@@ -446,7 +477,16 @@ fn handle_http(ci: i64, head: u8[:]) -> bool {
         resp.append(accept);
         resp.append("\r\n\r\n");
         c.ws = true;
-        return gn_send(c.fd, resp);
+        c.host.clear();
+        let host = header_value(head, "host");
+        if host.len <= 256 { c.host.append(host); }
+        guard gn_send(c.fd, resp) else { return false; }
+        var auth: u8[>..] = [];
+        auth.append("[\"AUTH\",");
+        format_escaped(auth, c.challenge, ESC_JSON);
+        auth.push(']');
+        send_text(ci, auth);
+        return true;
     }
     var resp: u8[>..] = [];
     if method == "OPTIONS" {
@@ -473,6 +513,7 @@ fn close_conn(ci: i64) {
     c.dead = false;
     buf_free(c.inb);
     buf_free(c.frg);
+    c.authed.clear();
 }
 
 // Drop the first n bytes of a connection's input.
@@ -592,6 +633,14 @@ fn add_conn(fd: i32) {
             s.frag_op = 0;
             s.inb = Buf { at: 0, len: 0, cap: 0 };
             s.frg = Buf { at: 0, len: 0, cap: 0 };
+            var rnd: u8[16] = [0; 16];
+            guard gn_random(rnd) else { s.used = false; gn_close(fd); return; }
+            var ch: u8[>..] = [];
+            format_hex(ch, rnd);
+            s.challenge.clear();
+            s.challenge.append(ch);
+            s.host.clear();
+            s.authed.clear();
             return;
         }
     }
@@ -624,7 +673,7 @@ fn build_relay_info() {
     format_escaped(out, SOFTWARE, ESC_JSON);
     out.append(",\"version\":");
     format_escaped(out, VERSION, ESC_JSON);
-    out.append(",\"supported_nips\":[1,9,11,40,45,70]");
+    out.append(",\"supported_nips\":[1,9,11,40,42,45,70]");
     format(out, ",\"limitation\":{\"max_message_length\":", MAX_MESSAGE,
            ",\"max_subscriptions\":", MAX_SUBSCRIPTIONS,
            ",\"max_filters\":", MAX_FILTERS,
@@ -638,6 +687,7 @@ fn build_relay_info() {
 
 fn main() {
     build_relay_info();
+    relay_url = env_or("RELAY_URL", "");
     let port_s = env_or("PORT", "8080");
     let port, port_ok = parse_int(port_s);
     let url = env_or("DATABASE_URL", "postgres://postgres:postgres@localhost:5432/nostr");
