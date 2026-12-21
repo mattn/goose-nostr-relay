@@ -680,7 +680,7 @@ fn build_relay_info() {
     format_escaped(out, SOFTWARE, ESC_JSON);
     out.append(",\"version\":");
     format_escaped(out, VERSION, ESC_JSON);
-    out.append(",\"supported_nips\":[1,9,11,40,42,45,70]");
+    out.append(",\"supported_nips\":[1,9,11,40,42,45,59,70]");
     format(out, ",\"limitation\":{\"max_message_length\":", MAX_MESSAGE,
            ",\"max_subscriptions\":", MAX_SUBSCRIPTIONS,
            ",\"max_filters\":", MAX_FILTERS,
