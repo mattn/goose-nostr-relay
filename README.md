@@ -33,6 +33,7 @@ The relay listens on port 8080. Configuration is done with environment variables
 | --- | --- |
 | `DATABASE_URL` | `postgres://postgres:postgres@localhost:5432/nostr` |
 | `PORT` | `8080` |
+| `WEB_ROOT` | `public` |
 | `RELAY_NAME` | `goose-nostr-relay` |
 | `RELAY_DESCRIPTION` | `A Nostr relay implemented in Goose` |
 | `RELAY_PUBKEY` / `RELAY_CONTACT` / `RELAY_ICON` | (unset) |
