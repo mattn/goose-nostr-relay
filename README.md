@@ -14,6 +14,7 @@ A [Nostr](https://github.com/nostr-protocol/nostr) relay written in [Goose](http
 - NIP-01: Basic protocol (including replaceable, ephemeral and addressable events)
 - NIP-09: Event deletion
 - NIP-11: Relay information document
+- NIP-17: Private direct messages (gift wraps are only served to their authenticated recipients)
 - NIP-40: Expiration timestamp
 - NIP-42: Authentication of clients to relays (gift wraps, kind 1059/21059, are only served to their authenticated recipients)
 - NIP-45: Event counts
