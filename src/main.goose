@@ -717,6 +717,16 @@ fn build_relay_info() {
     if pubkey.len > 0 { out.append(",\"pubkey\":"); format_escaped(out, pubkey, ESC_JSON); }
     if contact.len > 0 { out.append(",\"contact\":"); format_escaped(out, contact, ESC_JSON); }
     if icon.len > 0 { out.append(",\"icon\":"); format_escaped(out, icon, ESC_JSON); }
+    out.append(",\"relay_countries\":[");
+    var first = true;
+    for part in split(env_or("RELAY_COUNTRIES", "JP"), ',') {
+        let country = trim(part);
+        if country.len == 0 { continue; }
+        if !first { out.push(','); }
+        first = false;
+        format_escaped(out, country, ESC_JSON);
+    }
+    out.push(']');
     out.append(",\"software\":");
     format_escaped(out, SOFTWARE, ESC_JSON);
     out.append(",\"version\":");
