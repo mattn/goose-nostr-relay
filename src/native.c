@@ -94,6 +94,14 @@ bool gn_send(int32_t fd, bytes_t data) {
     return true;
 }
 
+/* Send what fits without waiting: bytes sent, 0 when the socket buffer is
+   full, -1 when the peer is gone. */
+int64_t gn_send_some(int32_t fd, bytes_t data) {
+    ssize_t n = send(fd, data.data, (size_t)data.len, MSG_NOSIGNAL);
+    if (n < 0) return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR ? 0 : -1;
+    return n;
+}
+
 void gn_close(int32_t fd) { close(fd); }
 
 /* The peer's address as text (an IPv4-mapped address as plain IPv4) into

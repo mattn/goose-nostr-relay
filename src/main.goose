@@ -28,18 +28,21 @@ let CREATED_AT_UPPER_LIMIT = 900;
 let MAX_SUBID_LENGTH = 64;
 let MAX_HTTP_HEADER = 16384;
 let MAX_LOG_MESSAGE = 1024;
+let PAGE_STALL_SECONDS = 15;
 
 extern fn gn_listen(port: i32) -> i32;
 extern fn gn_accept(lfd: i32) -> i32;
 extern fn gn_poll(fds: PollFd[:], timeout_ms: i32) -> i32;
 extern fn gn_recv(fd: i32, buf: u8[:]) -> i64;
 extern fn gn_send(fd: i32, data: const u8[:]) -> bool;
+extern fn gn_send_some(fd: i32, data: const u8[:]) -> i64;
 extern fn gn_close(fd: i32);
 extern fn gn_random(buf: u8[:]) -> bool;
 extern fn gn_peer(fd: i32, buf: u8[:]) -> i64;
 
 struct PollFd { fd: i32, events: i16, revents: i16 }
 let POLLIN: i16 = 1;
+let POLLOUT: i16 = 4;
 
 // A run of bytes in `bufs`: where it starts, how much is used, how much is
 // reserved. Buffers grow on demand, so an idle connection holds almost nothing.
@@ -50,6 +53,9 @@ struct Conn {
     fd: i32,
     ws: bool,            // past the HTTP upgrade
     dead: bool,          // to be closed at the end of this loop turn
+    page: i64,           // the file of `pages` being sent, or -1
+    sent: i64,           // how much of it went out
+    sent_at: i64,        // when some of it last did
     frag_op: u8,         // opcode of the fragmented message being assembled
     inb: Buf,            // bytes read but not yet handled
     frg: Buf,            // a fragmented message so far
@@ -67,6 +73,12 @@ struct Sub {
     len: i64,
 }
 
+// A file of the web page: where its complete HTTP response is in `page_data`.
+// These are too large to wait for, so they go out piecemeal from the main loop.
+struct Page { path: u8[..32], at: i64, len: i64 }
+
+var pages: Page[>..] = [];
+var page_data: u8[>..] = [];
 var conns: Conn[256];
 var subs: Sub[5120];
 var reqs = slice_pool<u8> {};
@@ -439,20 +451,43 @@ fn contains_ci(s: u8[:], word: u8[:]) -> bool {
     return find(low, word) >= 0;
 }
 
-let INDEX_HTML = """
-    <!doctype html>
-    <html><head><meta charset="utf-8"><title>goose-nostr-relay</title>
-    <style>body{font-family:system-ui,sans-serif;max-width:40rem;margin:3rem auto;padding:0 1rem;line-height:1.6}code{background:#eee;padding:.1rem .3rem;border-radius:3px}</style>
-    </head><body>
-    <h1>goose-nostr-relay</h1>
-    <p>A <a href="https://github.com/nostr-protocol/nips">Nostr</a> relay written in
-    <a href="https://github.com/aardappel/goose">Goose</a>.</p>
-    <p>Connect a Nostr client to this URL with <code>wss://</code>. The relay information
-    document (NIP-11) is served to requests with <code>Accept: application/nostr+json</code>.</p>
-    </body></html>
-    """;
+fn load_page(root: const u8[:], path: const u8[:], file: const u8[:], content_type: const u8[:]) {
+    var body: u8[>..] = [];
+    if !read_file(str(root, "/", file), body) { print("cannot read ", root, "/", file); return; }
+    let at = page_data.len;
+    format(page_data, "HTTP/1.1 200 OK\r\nContent-Type: ", content_type, "\r\nContent-Length: ", body.len, "\r\nConnection: close\r\n\r\n");
+    page_data.append(body);
+    var name: u8[..32] = [];
+    name.append(path);
+    pages.push(Page { path: name, at: at, len: page_data.len - at });
+}
 
-// Respond to a complete request head. Returns false to close afterwards.
+fn load_pages() {
+    let root = env_or("WEB_ROOT", "public");
+    load_page(root, "/", "index.html", "text/html; charset=utf-8");
+    load_page(root, "/app.js", "app.js", "text/javascript; charset=utf-8");
+    load_page(root, "/logo.png", "logo.png", "image/png");
+}
+
+fn find_page(target: const u8[:]) -> i64 {
+    let q = find(target, "?");
+    let path = if q >= 0 { target[..q] } else { target };
+    for p, i in pages { if p.path == path { return i; } }
+    return -1;
+}
+
+// Send the next piece of a page; the connection closes after the last one.
+fn send_page(ci: i64) {
+    let c .= conns[ci];
+    let p .= pages[c.page];
+    let n = gn_send_some(c.fd, page_data[p.at + c.sent..p.at + p.len]);
+    if n < 0 { c.dead = true; return; }
+    if n > 0 { c.sent += n; c.sent_at = now(); }
+    if c.sent == p.len { c.dead = true; }
+}
+
+// Respond to a complete request head. Returns false to close afterwards, which
+// for a page is when all of it is sent.
 fn handle_http(ci: i64, head: u8[:]) -> bool {
     let c .= conns[ci];
     let line_end = find(head, "\r\n");
@@ -497,8 +532,13 @@ fn handle_http(ci: i64, head: u8[:]) -> bool {
         format(resp, "HTTP/1.1 200 OK\r\nContent-Type: application/nostr+json\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: *\r\nAccess-Control-Allow-Methods: GET, OPTIONS\r\nContent-Length: ", relay_info.len, "\r\nConnection: close\r\n\r\n");
         resp.append(relay_info);
     } else {
-        format(resp, "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ", INDEX_HTML.len, "\r\nConnection: close\r\n\r\n");
-        resp.append(INDEX_HTML);
+        c.page = find_page(if parts.len > 1 { parts[1] } else { "" });
+        if c.page >= 0 {
+            c.sent = 0;
+            c.sent_at = now();
+            return true;
+        }
+        resp.append("HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found");
     }
     gn_send(c.fd, resp);
     return false;
@@ -606,7 +646,7 @@ fn process_http(ci: i64) {
     let keep = handle_http(ci, buf[..end]);
     consume(ci, end + 4);
     if !keep { c.dead = true; return; }
-    if c.inb.len > 0 { process_ws(ci); }
+    if c.ws && c.inb.len > 0 { process_ws(ci); }
 }
 
 fn service(ci: i64) {
@@ -621,7 +661,7 @@ fn service(ci: i64) {
         if n <= 0 { c.dead = true; return; }
         if !buf_append(c.inb, tmp[..n], limit) { c.dead = true; return; }
         if c.ws { process_ws(ci); } else { process_http(ci); }
-        if c.dead { return; }
+        if c.dead || c.page >= 0 { return; }
     }
 }
 
@@ -633,6 +673,7 @@ fn add_conn(fd: i32) {
             s.fd = fd;
             s.ws = false;
             s.dead = false;
+            s.page = -1;
             s.frag_op = 0;
             s.inb = Buf { at: 0, len: 0, cap: 0 };
             s.frg = Buf { at: 0, len: 0, cap: 0 };
@@ -694,6 +735,7 @@ fn build_relay_info() {
 
 fn main() {
     build_relay_info();
+    load_pages();
     relay_url = env_or("RELAY_URL", "");
     let port_s = env_or("PORT", "8080");
     let port, port_ok = parse_int(port_s);
@@ -711,9 +753,9 @@ fn main() {
         var idx: i64[>..] = [];
         fds.push(PollFd { fd: lfd, events: POLLIN, revents: 0 });
         for c, i in conns {
-            if c.used { fds.push(PollFd { fd: c.fd, events: POLLIN, revents: 0 }); idx.push(i); }
+            if c.used { fds.push(PollFd { fd: c.fd, events: if c.page >= 0 { POLLOUT } else { POLLIN }, revents: 0 }); idx.push(i); }
         }
-        if gn_poll(fds, 1000) <= 0 { continue; }
+        if gn_poll(fds, 1000) < 0 { continue; }
         if fds[0].revents != 0 {
             loop {
                 let fd = gn_accept(lfd);
@@ -722,10 +764,13 @@ fn main() {
             }
         }
         for ci, k in idx {
-            if fds[k + 1].revents != 0 && conns[ci].used && !conns[ci].dead { service(ci); }
+            if fds[k + 1].revents != 0 && conns[ci].used && !conns[ci].dead {
+                if conns[ci].page >= 0 { send_page(ci); } else { service(ci); }
+            }
         }
         for c, i in conns {
-            if c.used && c.dead { close_conn(i); }
+            let stalled = c.used && c.page >= 0 && now() - c.sent_at > PAGE_STALL_SECONDS;
+            if c.used && (c.dead || stalled) { close_conn(i); }
         }
     }
 }
